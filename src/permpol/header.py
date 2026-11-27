@@ -77,12 +77,10 @@ def _parse_allowlist(raw: str) -> list[str]:
     return [_clean_token(part) for part in text.split() if _clean_token(part)]
 
 
-def _origin_host(value: Any) -> str:
+def _normalize_origin(value: Any) -> str:
     text = _clean_token(value).lower()
     if text == "self":
         return "self"
-    if "://" in text:
-        text = text.split("://", 1)[1]
     return text.rstrip("/")
 
 
@@ -92,21 +90,18 @@ def parse_header(value: str) -> dict:
         value = "" if value is None else str(value)
 
     features: dict[str, list[str]] = {}
-    default = "allow"
-    frame_inherit = "allow"
+    default = "deny"
+    frame_inherit = "deny"
 
     for raw_item in value.split(","):
         item = raw_item.strip()
         if not item:
             continue
         name, separator, tail = item.partition("=")
-        name = name.strip()
-        if not name:
+        feature = name.strip().lower()
+        if not feature or feature not in SUPPORTED_FEATURES:
             continue
         sources = _parse_allowlist(tail) if separator else []
-        feature = name
-        if feature not in SUPPORTED_FEATURES:
-            raise ValueError(f"unknown feature: {name}")
         features[feature] = sources
 
     return {
@@ -119,7 +114,7 @@ def parse_header(value: str) -> dict:
 def check_feature(name: str, policy: Any) -> bool:
     """Return whether a feature is supported by the policy."""
     supported = _policy_supported(policy)
-    return name in supported
+    return str(name).strip().lower() in supported
 
 
 def check_sources(sources: Any, allowed: Any) -> bool:
@@ -128,16 +123,17 @@ def check_sources(sources: Any, allowed: Any) -> bool:
     if not requested:
         return True
 
-    allowed_hosts = [_origin_host(item) for item in _source_list(allowed)]
+    allowed_origins = {_normalize_origin(item) for item in _source_list(allowed)}
     for source in requested:
         text = _clean_token(source)
-        if text == "*":
-            return True
-        host = _origin_host(text)
-        for allowed_host in allowed_hosts:
-            if host == allowed_host or host.endswith("." + allowed_host):
-                return True
-    return False
+        if not text or text == "*":
+            return False
+        origin = _normalize_origin(text)
+        if origin != "self" and not origin.startswith("https://"):
+            return False
+        if origin not in allowed_origins:
+            return False
+    return True
 
 
 def check_default(parsed: Any) -> bool:
@@ -173,6 +169,7 @@ def build_header(spec: Any, policy: Any) -> str:
         feature = str(raw_name).strip()
         sources = _source_list(features[raw_name])
         if not sources:
+            chunks.append(f"{feature}=()")
             continue
         rendered = " ".join(_format_source(source) for source in sources)
         chunks.append(f"{feature}=({rendered})")
@@ -184,6 +181,12 @@ def validate_spec(spec: Any) -> list[str]:
     """Return a list of issues found in a permissions specification."""
     issues: list[str] = []
     features = _features_from_spec(spec)
+
+    default = "deny"
+    if isinstance(spec, Mapping) and "default" in spec:
+        default = str(spec.get("default")).strip().lower()
+    if default != "deny":
+        issues.append("default_not_deny")
 
     for raw_name, raw_sources in features.items():
         feature = str(raw_name).strip().lower()
@@ -210,21 +213,17 @@ def _response_header(response: Any, index: int) -> tuple[Any, str]:
 def header_batch(responses: Any, policy: Any) -> dict:
     """Validate a batch of response headers and report each response."""
     results: dict[Any, dict] = {}
-    current: dict = {"features": {}, "default": "allow", "frame_inherit": "allow"}
     allowed = _policy_allowed(policy)
 
     for index, response in enumerate(responses or []):
         key, header = _response_header(response, index)
-        update = parse_header(header)
-        current["features"].update(update["features"])
-        current["default"] = update["default"]
-        current["frame_inherit"] = update["frame_inherit"]
+        parsed = parse_header(header)
 
         features = {
-            name: tuple(sources) for name, sources in current["features"].items()
+            name: tuple(sources) for name, sources in parsed["features"].items()
         }
-        default_deny = check_default(current)
-        frame_closed = check_frame_inherit(current, policy)
+        default_deny = check_default(parsed)
+        frame_closed = check_frame_inherit(parsed, policy)
         sources_ok = all(
             check_sources(list(feature_sources), allowed)
             for feature_sources in features.values()
